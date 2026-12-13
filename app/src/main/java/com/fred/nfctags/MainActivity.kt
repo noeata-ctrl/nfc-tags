@@ -2,6 +2,7 @@ package com.fred.nfctags
 
 import android.app.PendingIntent
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.nfc.NfcAdapter
 import android.nfc.Tag
 import android.os.Build
@@ -43,6 +44,10 @@ class MainActivity : ComponentActivity() {
     private val status = mutableStateOf("Aproxime uma tag NFC do aparelho.")
     private val pending = mutableStateOf<WriteAction?>(null)
     private val nfcSupported = mutableStateOf(true)
+    private val hceSupported = mutableStateOf(true)
+    private val emuName = mutableStateOf<String?>(null)
+    private val emuEnabled = mutableStateOf(false)
+    private val emuJump = mutableStateOf(0)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -50,6 +55,11 @@ class MainActivity : ComponentActivity() {
         saved.addAll(store.load())
         nfcAdapter = NfcAdapter.getDefaultAdapter(this)
         nfcSupported.value = nfcAdapter != null
+        hceSupported.value = packageManager.hasSystemFeature(
+            PackageManager.FEATURE_NFC_HOST_CARD_EMULATION
+        )
+        emuName.value = EmulationState.activeName(this)
+        emuEnabled.value = EmulationState.isEnabled(this)
 
         setContent {
             MaterialTheme(colorScheme = lightColorScheme()) {
@@ -59,7 +69,20 @@ class MainActivity : ComponentActivity() {
                     status = status.value,
                     pending = pending.value,
                     nfcSupported = nfcSupported.value,
+                    hceSupported = hceSupported.value,
+                    emuName = emuName.value,
+                    emuEnabled = emuEnabled.value,
+                    emuJump = emuJump.value,
                     onSaveScanned = { name -> saveScanned(name) },
+                    onSaveAndEmulate = { name ->
+                        saveScanned(name)?.let { emulate(it) }
+                    },
+                    onEmulate = { tag -> emulate(tag) },
+                    onToggleEmulation = { on ->
+                        EmulationState.setEnabled(this, on)
+                        emuEnabled.value = on
+                        status.value = if (on) "Emulação ligada." else "Emulação desligada."
+                    },
                     onDelete = { id ->
                         store.delete(id)
                         saved.removeAll { it.id == id }
@@ -154,8 +177,20 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun saveScanned(name: String) {
-        val s = scanned.value ?: return
+    private fun emulate(tag: SavedTag) {
+        if (tag.ndefBase64.isEmpty()) {
+            status.value = "Essa tag não tem dados NDEF, então não há o que emular."
+            return
+        }
+        EmulationState.setActive(this, tag.name, tag.ndefBase64)
+        emuName.value = tag.name
+        emuEnabled.value = true
+        emuJump.value += 1
+        status.value = "Celular emulando \"${tag.name}\". Encoste num leitor NFC."
+    }
+
+    private fun saveScanned(name: String): SavedTag? {
+        val s = scanned.value ?: return null
         val tag = SavedTag(
             id = (s.uidHex + "-" + System.currentTimeMillis()),
             name = name.ifBlank { "Tag ${s.uidHex}" },
@@ -168,13 +203,14 @@ class MainActivity : ComponentActivity() {
         store.add(tag)
         saved.add(0, tag)
         status.value = "Tag \"${tag.name}\" cadastrada."
+        return tag
     }
 }
 
 /* ----------------------------- UI ----------------------------- */
 
 private enum class Screen(val title: String) {
-    READ("Ler"), LIBRARY("Salvos"), WRITE("Gravar")
+    READ("Ler"), LIBRARY("Salvos"), WRITE("Gravar"), EMULATE("Emular")
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -185,7 +221,14 @@ private fun AppScreen(
     status: String,
     pending: WriteAction?,
     nfcSupported: Boolean,
+    hceSupported: Boolean,
+    emuName: String?,
+    emuEnabled: Boolean,
+    emuJump: Int,
     onSaveScanned: (String) -> Unit,
+    onSaveAndEmulate: (String) -> Unit,
+    onEmulate: (SavedTag) -> Unit,
+    onToggleEmulation: (Boolean) -> Unit,
     onDelete: (String) -> Unit,
     onArmWriteText: (String) -> Unit,
     onArmWriteUri: (String) -> Unit,
@@ -193,6 +236,7 @@ private fun AppScreen(
     onCancelPending: () -> Unit
 ) {
     var screen by remember { mutableStateOf(Screen.READ) }
+    LaunchedEffect(emuJump) { if (emuJump > 0) screen = Screen.EMULATE }
 
     Scaffold(
         topBar = { TopAppBar(title = { Text("NFC Tags") }) },
@@ -208,6 +252,7 @@ private fun AppScreen(
                                     Screen.READ -> Icons.Filled.Nfc
                                     Screen.LIBRARY -> Icons.Filled.List
                                     Screen.WRITE -> Icons.Filled.Edit
+                                    Screen.EMULATE -> Icons.Filled.PhoneAndroid
                                 },
                                 contentDescription = s.title
                             )
@@ -234,9 +279,10 @@ private fun AppScreen(
             Spacer(Modifier.height(16.dp))
 
             when (screen) {
-                Screen.READ -> ReadScreen(scanned, onSaveScanned)
-                Screen.LIBRARY -> LibraryScreen(saved, onDelete, onArmCopy)
+                Screen.READ -> ReadScreen(scanned, onSaveScanned, onSaveAndEmulate)
+                Screen.LIBRARY -> LibraryScreen(saved, onDelete, onArmCopy, onEmulate)
                 Screen.WRITE -> WriteScreen(onArmWriteText, onArmWriteUri)
+                Screen.EMULATE -> EmulateScreen(hceSupported, emuName, emuEnabled, onToggleEmulation)
             }
         }
     }
@@ -270,7 +316,11 @@ private fun WarningCard(text: String) {
 }
 
 @Composable
-private fun ReadScreen(scanned: ScannedTag?, onSave: (String) -> Unit) {
+private fun ReadScreen(
+    scanned: ScannedTag?,
+    onSave: (String) -> Unit,
+    onSaveAndEmulate: (String) -> Unit
+) {
     Text("Ler tag", style = MaterialTheme.typography.titleLarge)
     Spacer(Modifier.height(8.dp))
     if (scanned == null) {
@@ -304,13 +354,22 @@ private fun ReadScreen(scanned: ScannedTag?, onSave: (String) -> Unit) {
         Spacer(Modifier.width(8.dp))
         Text("Cadastrar esta tag")
     }
+    if (scanned.ndefBytes != null) {
+        Spacer(Modifier.height(8.dp))
+        FilledTonalButton(onClick = { onSaveAndEmulate(name) }, modifier = Modifier.fillMaxWidth()) {
+            Icon(Icons.Filled.PhoneAndroid, contentDescription = null)
+            Spacer(Modifier.width(8.dp))
+            Text("Cadastrar e usar no celular")
+        }
+    }
 }
 
 @Composable
 private fun LibraryScreen(
     saved: List<SavedTag>,
     onDelete: (String) -> Unit,
-    onCopy: (SavedTag) -> Unit
+    onCopy: (SavedTag) -> Unit,
+    onEmulate: (SavedTag) -> Unit
 ) {
     Text("Tags cadastradas", style = MaterialTheme.typography.titleLarge)
     Spacer(Modifier.height(8.dp))
@@ -344,6 +403,14 @@ private fun LibraryScreen(
                         Icon(Icons.Filled.Delete, contentDescription = null)
                         Spacer(Modifier.width(6.dp))
                         Text("Excluir")
+                    }
+                }
+                if (tag.ndefBase64.isNotEmpty()) {
+                    Spacer(Modifier.height(6.dp))
+                    FilledTonalButton(onClick = { onEmulate(tag) }, modifier = Modifier.fillMaxWidth()) {
+                        Icon(Icons.Filled.PhoneAndroid, contentDescription = null)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Usar no celular")
                     }
                 }
             }
@@ -389,6 +456,58 @@ private fun WriteScreen(onText: (String) -> Unit, onUri: (String) -> Unit) {
         enabled = uri.length > 8,
         modifier = Modifier.fillMaxWidth()
     ) { Text("Gravar URL") }
+}
+
+@Composable
+private fun EmulateScreen(
+    hceSupported: Boolean,
+    emuName: String?,
+    emuEnabled: Boolean,
+    onToggle: (Boolean) -> Unit
+) {
+    Text("Usar o celular como tag", style = MaterialTheme.typography.titleLarge)
+    Spacer(Modifier.height(8.dp))
+
+    if (!hceSupported) {
+        WarningCard("Este aparelho não suporta emulação de cartão NFC (HCE), então não consegue funcionar como tag.")
+        return
+    }
+
+    if (emuName == null) {
+        Text("Nenhuma tag escolhida. Leia uma tag e toque em \"Cadastrar e usar no celular\", ou toque em \"Usar no celular\" numa tag da aba Salvos.")
+        return
+    }
+
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(14.dp)) {
+            Text("Tag ativa", style = MaterialTheme.typography.labelLarge)
+            Text(emuName, style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(12.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    if (emuEnabled) "Emulação ligada" else "Emulação desligada",
+                    modifier = Modifier.weight(1f)
+                )
+                Switch(checked = emuEnabled, onCheckedChange = onToggle)
+            }
+        }
+    }
+
+    Spacer(Modifier.height(16.dp))
+    Text("Como usar", style = MaterialTheme.typography.titleMedium)
+    Text(
+        "1. Deixe a tela do celular ligada e o NFC ativado.\n" +
+            "2. Encoste a parte de trás do celular no leitor NFC (ou em outro celular).\n" +
+            "3. O leitor recebe o conteúdo da tag (texto, URL etc.)."
+    )
+    Spacer(Modifier.height(16.dp))
+    Text("Limites", style = MaterialTheme.typography.titleMedium)
+    Text(
+        "O celular entrega só o conteúdo NDEF da tag. O UID é aleatório na emulação " +
+            "(regra do Android), então leitores que conferem o UID, crachás de acesso, " +
+            "cartões de transporte e de pagamento não vão aceitar.",
+        style = MaterialTheme.typography.bodySmall
+    )
 }
 
 @Composable

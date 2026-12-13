@@ -8,12 +8,14 @@ App Android simples para **ler, cadastrar, gravar e copiar** dados NFC (NDEF) em
 - **Cadastrar**: dê um nome para a tag lida e salve na biblioteca do app (fica guardado no aparelho).
 - **Gravar**: escreva um texto ou uma URL em uma tag regravável.
 - **Copiar**: pegue o conteúdo NDEF de uma tag salva e grave em outra tag regravável.
+- **Emular (usar o celular como tag)**: escolha uma tag cadastrada e o celular passa a responder a leitores NFC com o conteúdo dela, via HCE (Host Card Emulation). Funciona como uma tag NDEF Type 4.
 
 ## O que o app NÃO faz (e por quê)
 
 Um app Android padrão usa a API pública de NFC, que trabalha com o UID e com dados **NDEF**. Por isso ele:
 
 - **não clona o UID** de uma tag (o UID é fixo de fábrica na maioria das tags);
+- na emulação, o UID é **aleatório** (regra do Android), então leitores que conferem o UID não aceitam;
 - **não copia cartões protegidos/criptografados** — crachás de acesso, cartões de transporte e cartões de pagamento usam autenticação criptográfica e não podem ser copiados por NFC.
 
 O app funciona bem com tags regraváveis comuns, como **NTAG213 / NTAG215 / NTAG216** e similares.
